@@ -53,8 +53,12 @@ if settings.is_production:
             problems.append("EVOLUTION_API_KEY must be set when WHATSAPP_PROVIDER=evolution")
         if not settings.evolution_instance:
             problems.append("EVOLUTION_INSTANCE must be set when WHATSAPP_PROVIDER=evolution")
+        if not settings.evolution_webhook_secret:
+            logger.warning("EVOLUTION_WEBHOOK_SECRET is not set: /webhook/whatsapp accepts unauthenticated Evolution payloads.")
     else:
         problems.append(f"Unsupported WHATSAPP_PROVIDER: {settings.whatsapp_provider!r}")
+    if not settings.bank_account_number:
+        logger.warning("BANK_ACCOUNT_NUMBER is not set: checkout payment instructions will be incomplete.")
     if settings.database_url.startswith("sqlite"):
         logger.warning("Production is using SQLite. Use PostgreSQL: SQLite files can be lost when the app redeploys.")
     if problems:

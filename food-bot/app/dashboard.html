@@ -1707,7 +1707,7 @@
   </div>
 
 <script>
-let data = { items: [], orders: [], riders: [], areas: [], archivedRiders: [], takeovers: [] };
+let data = { items: [], orders: [], riders: [], areas: [], archivedRiders: [], takeovers: [], storeStatus: null };
 let searchQuery = '';
 let orderFilter = 'all';
 let menuCatFilter = 'all';
@@ -1873,15 +1873,16 @@ function setMenuCatFilter(c) { menuCatFilter = c; render(); }
 
 async function load() {
   try {
-    const [items, orders, riders, areas, archivedRiders, takeovers] = await Promise.all([
+    const [items, orders, riders, areas, archivedRiders, takeovers, storeStatus] = await Promise.all([
       request('/api/staff/menu'),
       request('/api/staff/orders'),
       request('/api/staff/riders'),
       request('/api/staff/delivery-areas'),
       request('/api/staff/riders/archived'),
-      request('/api/staff/takeovers').catch(() => [])
+      request('/api/staff/takeovers').catch(() => []),
+      request('/api/staff/store-status').catch(() => null)
     ]);
-    data = { items, orders, riders, areas, archivedRiders, takeovers };
+    data = { items, orders, riders, areas, archivedRiders, takeovers, storeStatus };
     render();
     updateSoundBtn();
     checkAlerts();
@@ -1938,6 +1939,9 @@ function detailBlock(o) {
   const out = [];
   if (Number(o.packaging_fee) > 0) {
     out.push(`<div class="muted">📦 Takeaway pack (${Number(o.packaging_fee) >= 300 ? 'Big' : 'Small'}): <strong>${money(o.packaging_fee)}</strong></div>`);
+  }
+  if (o.promo_label) {
+    out.push(`<div class="muted">🎉 ${esc(o.promo_label)} (-<strong>${money(o.delivery_discount || 0)}</strong>)</div>`);
   }
   if (f.type === 'pickup') {
     out.push('<div class="muted"><strong>Pickup order</strong> · Collect at the outlet</div>');
@@ -2153,6 +2157,54 @@ function takeoverLeft(until) {
   return diffMin >= 60 ? `${Math.floor(diffMin / 60)}h ${diffMin % 60}m left` : `${diffMin}m left`;
 }
 
+function storeControlHtml() {
+  const s = data.storeStatus;
+  if (!s) return '';
+  const openBadge = s.is_open ? '<span class="badge green">Open</span>' : '<span class="badge crimson">Closed</span>';
+  const promoBadge = s.promo_active ? '<span class="badge green">Promo On</span>' : '<span class="badge">Promo Off</span>';
+  const ends = s.promo_ends_at ? ` · Ends ${new Date(s.promo_ends_at).toLocaleDateString([], { month: 'short', day: 'numeric' })}` : '';
+  return `
+      <section class="section" style="margin-top:0">
+        <article class="card" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:14px 18px">
+          <div style="display:flex;flex-direction:column;gap:4px">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <strong>Kitchen &amp; Launch Promo</strong>
+              ${openBadge}
+              ${promoBadge}
+            </div>
+            <div class="muted" style="font-size:12.5px">
+              Hours: ${s.open_hour}:00 – ${s.close_hour - 12}:00 PM daily · ${s.promo_redemptions || 0} promo order${s.promo_redemptions === 1 ? '' : 's'} redeemed${ends}
+            </div>
+          </div>
+          <div class="actions" style="margin:0">
+            <button type="button" class="${s.manual_closed ? 'primary' : 'secondary'} btn-sm" onclick="toggleKitchen()">
+              ${s.manual_closed ? '▶️ Reopen Kitchen' : '⏸️ Pause Kitchen'}
+            </button>
+            <button type="button" class="${s.promo_active ? 'secondary' : 'primary'} btn-sm" onclick="togglePromo()">
+              ${s.promo_active ? 'Turn Promo Off' : 'Turn Promo On'}
+            </button>
+          </div>
+        </article>
+      </section>`;
+}
+async function toggleKitchen() {
+  const s = data.storeStatus;
+  if (!s) return;
+  try {
+    await request('/api/staff/store-status', { method: 'PATCH', body: JSON.stringify({ manual_closed: !s.manual_closed }) });
+    notice(!s.manual_closed ? 'Kitchen paused — new orders are blocked.' : 'Kitchen reopened!');
+    load();
+  } catch (e) { notice(e.message, true); }
+}
+async function togglePromo() {
+  const s = data.storeStatus;
+  if (!s) return;
+  try {
+    await request('/api/staff/store-status', { method: 'PATCH', body: JSON.stringify({ promo_active: !s.promo_active }) });
+    notice(!s.promo_active ? 'Launch promo enabled.' : 'Launch promo turned off.');
+    load();
+  } catch (e) { notice(e.message, true); }
+}
 function takeoverSectionHtml(limit = 4) {
   const list = (data.takeovers || []).slice(0, limit);
   if (!list.length) return '';
@@ -2324,6 +2376,8 @@ function render() {
           </div>
         </a>
       </section>
+
+      ${storeControlHtml()}
 
       ${takeoverSectionHtml(4)}
 
@@ -2767,8 +2821,28 @@ async function deleteOrder(id) {
   if (!ok) return;
   try { await request(`/api/staff/orders/${id}`, { method: 'DELETE' }); notice('Order deleted.'); load(); } catch (e) { notice(e.message, true); }
 }
-function viewReceipt(id) {
-  openModal('Payment receipt', `<img src="/api/staff/orders/${id}/receipt" alt="Payment receipt" style="max-width:100%;border-radius:12px;display:block" onerror="this.outerHTML='<p class=&quot;muted&quot;>Receipt preview unavailable. In dry-run mode no real image was uploaded; in production this shows the photo the customer sent.</p>'">`);
+async function viewReceipt(id) {
+  try {
+    const res = await fetch(`/api/staff/orders/${id}/receipt`);
+    if (!res.ok) {
+      openModal('Payment receipt', '<p class="muted">Receipt preview unavailable. In dry-run mode no real file was uploaded; in production this shows the photo or PDF the customer sent.</p>');
+      return;
+    }
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const blob = await res.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    if (ct.includes('pdf')) {
+      openModal('Payment receipt (PDF)', `
+        <iframe src="${blobUrl}" title="Payment receipt PDF" style="width:100%;height:70vh;border:0;border-radius:12px;background:#fff"></iframe>
+        <div class="actions" style="margin-top:10px">
+          <a class="button secondary btn-sm" href="${blobUrl}" target="_blank" rel="noopener">Open PDF in new tab</a>
+        </div>`);
+    } else {
+      openModal('Payment receipt', `<img src="${blobUrl}" alt="Payment receipt" style="max-width:100%;border-radius:12px;display:block">`);
+    }
+  } catch (e) {
+    openModal('Payment receipt', '<p class="muted">Could not load receipt preview.</p>');
+  }
 }
 async function deleteMenu(id) {
   const ok = await confirmModal('Delete menu item', 'This permanently removes the item from the menu. This cannot be undone. Continue?', 'Delete', true);

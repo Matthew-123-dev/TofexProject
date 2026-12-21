@@ -494,13 +494,44 @@ async def handle_incoming(session: AsyncSession, msg: IncomingMessage) -> None:
     if open_fulfillment is not None and (
         open_fulfillment.stage in CHECKOUT_LOCKED_STAGES
         or open_fulfillment.address_editing
-        or msg.type in ("image", "location")
+        or msg.type in ("image", "document", "location")
+        or (open_fulfillment.stage == FulfillmentStage.AWAITING_PAYMENT and msg.type == "unsupported_media")
         or text in CANCEL_COMMANDS
         or text in BACK_COMMANDS
         or text == "address"
         or rid in {"cancel", "nav:back", "checkout:edit_items", "cart:view"}
     ):
         return await handle_checkout_flow(session, user, open_fulfillment, msg)
+
+    if rid.startswith("notreceived:"):
+        batch_text = rid.removeprefix("notreceived:")
+        return await handle_not_received(session, user, int(batch_text) if batch_text.isdecimal() else 0)
+
+    if msg.type == "unsupported_media":
+        media_kind = (raw_text or "that file").lower()
+        await whatsapp.send_text(
+            user.phone_number,
+            (
+                f"🙈 I can't process {media_kind}s just yet.\n"
+                "Please send *menu* to tap your order, type what you'd like (e.g. *2 jollof rice, 1 coke*), "
+                "or reply *HELP* to chat with our team!"
+            ),
+        )
+        return
+
+    if session is not None:
+        is_open, closed_reason = await order_service.check_store_open(session, now=now)
+        if not is_open:
+            open_lbl = order_service._hour_label(settings.store_open_hour)
+            await whatsapp.send_text(
+                user.phone_number,
+                (
+                    f"🌙 *{settings.brand_name} is currently closed.*\n"
+                    f"{closed_reason}\n\n"
+                    f"Send *menu* when we reopen at *{open_lbl}*, or reply *HELP* to leave a message for our team."
+                ),
+            )
+            return
 
     if text == "address":
         if await get_in_progress_fulfillment(session, user.id) is not None:
@@ -583,9 +614,6 @@ async def handle_incoming(session: AsyncSession, msg: IncomingMessage) -> None:
         _CUSTOM_QTY_ITEM.pop(user.phone_number, None)
         _clear_typed_draft(user.phone_number)
         return await handle_repeat_last_order(session, user)
-    if rid.startswith("notreceived:"):
-        batch_text = rid.removeprefix("notreceived:")
-        return await handle_not_received(session, user, int(batch_text) if batch_text.isdecimal() else 0)
     if rid.startswith("menupg:"):
         menu_page_text = rid.removeprefix("menupg:")
         if not menu_page_text.isdecimal():
@@ -695,7 +723,7 @@ async def handle_incoming(session: AsyncSession, msg: IncomingMessage) -> None:
         _clear_typed_draft(user.phone_number)
         return await handle_checkout(session, user)
 
-    if user.current_state == SessionState.AWAITING_RECEIPT and msg.type == "image" and msg.media_id:
+    if user.current_state == SessionState.AWAITING_RECEIPT and msg.type in ("image", "document") and msg.media_id:
         return await handle_receipt_upload(session, user, msg.media_id)
 
     if open_fulfillment is not None:
@@ -1172,7 +1200,13 @@ async def handle_menu_request(session: AsyncSession | None, user: User, page: in
         ctx = "Tap Repeat, a combo, Categories, or type your order:"
     else:
         title_line = f"{step_lbl} · 👋 {settings.brand_name}"
-        ctx = "Tap a combo, browse Categories, or type your order (e.g. 2 jollof, 1 coke):"
+        if await order_service.is_promo_period_active(session):
+            ctx = (
+                f"🎉 Free 1st delivery ({naira(settings.promo_min_subtotal)}+ min)! "
+                "Tap a combo, Categories, or type your order:"
+            )
+        else:
+            ctx = "Tap a combo, browse Categories, or type your order (e.g. 2 jollof, 1 coke):"
 
     body = _format_poll_header(title_line, ctx)
     await whatsapp.send_list(user.phone_number, body, "View menu", "Quick Menu", rows)
@@ -2354,12 +2388,13 @@ async def handle_checkout_flow(
         return
 
     if stage == FulfillmentStage.AWAITING_PAYMENT:
-        if msg.type == "image" and msg.media_id:
+        if msg.type in ("image", "document") and msg.media_id:
             batch.receipt_media_id = msg.media_id
             try:
                 content, mime = await whatsapp.download_media(msg.media_id)
                 mime_clean = (mime or "").strip().lower()
-                if content and len(content) <= MAX_RECEIPT_BYTES and mime_clean.startswith("image/"):
+                is_valid_receipt = mime_clean.startswith("image/") or mime_clean == "application/pdf"
+                if content and len(content) <= MAX_RECEIPT_BYTES and is_valid_receipt:
                     session.add(
                         ReceiptImage(
                             payment_batch_id=batch.id,
@@ -2389,6 +2424,12 @@ async def handle_checkout_flow(
             user.current_state = SessionState.AWAITING_APPROVAL
             await whatsapp.send_text(user.phone_number, M10_RECEIPT)
             return
+        if msg.type == "unsupported_media":
+            await whatsapp.send_text(
+                user.phone_number,
+                "📸 Please send a *photo/screenshot or PDF* of your bank transfer receipt here so our team can confirm your payment.",
+            )
+            return
         if lowered == "address":
             await start_address_edit(session, user, fulfillment)
             return
@@ -2400,7 +2441,7 @@ async def handle_checkout_flow(
             return
         await whatsapp.send_text(
             user.phone_number,
-            "📸 Please send your payment receipt photo here, reply *ADDRESS* to update your address, or reply *CANCEL* to cancel.",
+            "📸 Please send your payment receipt (photo/screenshot or PDF) here, reply *ADDRESS* to update your address, or reply *CANCEL* to cancel.",
         )
         return
 
@@ -2438,7 +2479,7 @@ async def _send_saved_address_prompt(
     await whatsapp.send_buttons(
         user.phone_number,
         (
-            f"Step 5 of 6: Confirm delivery address\n"
+            f"{_step_label(user.phone_number, 'summary')}: Confirm delivery address\n"
             f"📍 {saved.street}, {area.name}\n"
             f"Landmark: {saved.landmark}\n"
             f"{fee_line}"
@@ -3083,8 +3124,15 @@ async def send_summary(
         ]
     else:
         area = await session.get(DeliveryArea, fulfillment.area_id) if fulfillment.area_id else None
+        promo_ok = False
+        promo_label: str | None = None
         if area is not None:
-            fee_text, total_text = naira(area.fee), naira(base_total + area.fee)
+            promo_ok, promo_label = await order_service.is_first_order_free_delivery_eligible(session, user.id, subtotal)
+            if promo_ok:
+                fee_text = f"~{naira(area.fee)}~ *FREE* 🎉 ({promo_label})"
+                total_text = naira(base_total)
+            else:
+                fee_text, total_text = naira(area.fee), naira(base_total + area.fee)
         else:  # "Other area": staff will quote the fee after the customer confirms
             fee_text, total_text = "to be confirmed", f"{naira(base_total)} + delivery fee"
         pin_line = "📌 GPS Pin: Shared ✅\n" if fulfillment.latitude is not None and fulfillment.longitude is not None else ""
@@ -3104,9 +3152,14 @@ async def send_summary(
         )
         if is_saved_mode and area is not None:
             short_addr = f"{(fulfillment.street or '')[:18]}, {(fulfillment.area_name or '')[:14]}".strip(" ,")
+            pickup_label = (
+                f"🏃 Switch to Pickup (Pay {naira(base_total)})"
+                if promo_ok
+                else f"🏃 Switch to Pickup (Pay {naira(base_total)} · Save {naira(area.fee)})"
+            )
             confirm_buttons = [
                 ("address:confirm", f"✅ Confirm & Pay {total_text} ({short_addr})"[:96]),
-                ("checkout:switch_pickup", f"🏃 Switch to Pickup (Pay {naira(base_total)} · Save {naira(area.fee)})"[:96]),
+                ("checkout:switch_pickup", pickup_label[:96]),
                 ("checkout:new_address", "📍 Deliver to a Different Address"),
                 ("address:extras", "📝 Add Pin / Phone / Note"),
                 ("checkout:edit_items", "🛒 Edit Cart"),
@@ -3157,6 +3210,8 @@ async def confirm_address(session: AsyncSession, user: User, fulfillment: Fulfil
 
     if fulfillment.fulfillment_type == "pickup":
         batch.delivery_fee = Decimal("0")
+        batch.delivery_discount = Decimal("0")
+        batch.promo_label = None
         batch.total_amount = base_total
         fulfillment.stage = FulfillmentStage.AWAITING_PAYMENT
         fulfillment.timer_started_at = now
@@ -3169,8 +3224,17 @@ async def confirm_address(session: AsyncSession, user: User, fulfillment: Fulfil
     await save_address(session, user, fulfillment)
     area = await session.get(DeliveryArea, fulfillment.area_id) if fulfillment.area_id else None
     if area:
-        batch.delivery_fee = area.fee
-        batch.total_amount = base_total + area.fee
+        promo_ok, promo_label = await order_service.is_first_order_free_delivery_eligible(session, user.id, subtotal)
+        if promo_ok:
+            batch.delivery_fee = Decimal("0.00")
+            batch.delivery_discount = area.fee
+            batch.promo_label = promo_label
+            batch.total_amount = base_total
+        else:
+            batch.delivery_fee = area.fee
+            batch.delivery_discount = Decimal("0.00")
+            batch.promo_label = None
+            batch.total_amount = base_total + area.fee
         fulfillment.expected_minutes = area.expected_minutes
         fulfillment.stage = FulfillmentStage.AWAITING_PAYMENT
         fulfillment.timer_started_at = now

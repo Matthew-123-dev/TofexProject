@@ -1,7 +1,8 @@
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,7 +10,7 @@ from sqlalchemy.orm import selectinload
 
 from app.config import settings
 from app.models import (
-    Cart, CartItem, Fulfillment, FulfillmentStage, MenuItem, Order, OrderItem, OrderStatus, PaymentBatch, User,
+    Cart, CartItem, Fulfillment, FulfillmentStage, MenuItem, Order, OrderItem, OrderStatus, PaymentBatch, StoreSettings, User,
 )
 from app.services import menu_service
 from app.utils import naira
@@ -276,7 +277,7 @@ async def restore_cart_from_batch(session: AsyncSession, user: User, batch: Paym
 
 
 async def get_last_order(session: AsyncSession, user_id: int) -> Order | None:
-    """Fetch the customer's most recent order (preferring PAID, otherwise most recent order with items)."""
+    """Fetch the customer's most recent PAID order with items (cancelled/pending drafts never count)."""
     paid_result = await session.execute(
         _order_query()
         .where(Order.user_id == user_id, Order.status == OrderStatus.PAID)
@@ -284,16 +285,99 @@ async def get_last_order(session: AsyncSession, user_id: int) -> Order | None:
         .limit(1)
     )
     paid = paid_result.scalar_one_or_none()
-    if paid is not None and paid.items:
-        return paid
-    any_result = await session.execute(
-        _order_query()
-        .where(Order.user_id == user_id)
-        .order_by(Order.id.desc())
-        .limit(1)
+    return paid if (paid is not None and paid.items) else None
+
+
+def _utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def local_store_now(now: datetime | None = None) -> datetime:
+    ref = _utc(now) or datetime.now(timezone.utc)
+    try:
+        tz = ZoneInfo(settings.store_timezone)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        tz = timezone(timedelta(hours=1))
+    return ref.astimezone(tz)
+
+
+def _hour_label(hour: int) -> str:
+    h = hour % 24
+    if h == 0:
+        return "12:00 AM"
+    if h < 12:
+        return f"{h}:00 AM"
+    if h == 12:
+        return "12:00 PM"
+    return f"{h - 12}:00 PM"
+
+
+async def get_or_create_store_settings(session: AsyncSession) -> StoreSettings:
+    store = await session.get(StoreSettings, 1)
+    if store is None:
+        store = StoreSettings(
+            id=1,
+            manual_closed=False,
+            closed_note=None,
+            promo_active=True,
+            promo_ends_at=datetime.now(timezone.utc) + timedelta(days=max(1, settings.promo_duration_days)),
+        )
+        session.add(store)
+        await session.flush()
+    return store
+
+
+async def check_store_open(session: AsyncSession, now: datetime | None = None) -> tuple[bool, str | None]:
+    store = await get_or_create_store_settings(session)
+    if store.manual_closed:
+        return False, store.closed_note or "Our kitchen is temporarily paused right now."
+    if settings.store_hours_enabled:
+        local_now = local_store_now(now)
+        if not (settings.store_open_hour <= local_now.hour < settings.store_close_hour):
+            return (
+                False,
+                f"Our ordering hours are *{_hour_label(settings.store_open_hour)} – {_hour_label(settings.store_close_hour)} daily*.",
+            )
+    return True, None
+
+
+async def is_promo_period_active(session: AsyncSession, now: datetime | None = None) -> bool:
+    if not settings.promo_enabled:
+        return False
+    store = await get_or_create_store_settings(session)
+    if not store.promo_active:
+        return False
+    ref = _utc(now) or datetime.now(timezone.utc)
+    local_now = local_store_now(ref)
+    if store.promo_ends_at is not None and ref > _utc(store.promo_ends_at):
+        return False
+    if settings.promo_end_date.strip():
+        try:
+            if local_now.date() > date.fromisoformat(settings.promo_end_date.strip()):
+                return False
+        except ValueError:
+            pass
+    return True
+
+
+async def is_first_order_free_delivery_eligible(
+    session: AsyncSession,
+    user_id: int,
+    subtotal: Decimal,
+    now: datetime | None = None,
+) -> tuple[bool, str | None]:
+    if subtotal < settings.promo_min_subtotal:
+        return False, None
+    if not await is_promo_period_active(session, now=now):
+        return False, None
+    paid_count = await session.scalar(
+        select(func.count()).select_from(Order).where(Order.user_id == user_id, Order.status == OrderStatus.PAID)
     )
-    order = any_result.scalar_one_or_none()
-    return order if (order is not None and order.items) else None
+    if (paid_count or 0) > 0:
+        return False, None
+    return True, settings.promo_name
 
 
 def _check_stock(cart_lines: list[tuple[int, list[tuple[CartItem, MenuItem]]]]) -> None:

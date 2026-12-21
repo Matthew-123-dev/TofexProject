@@ -824,6 +824,46 @@ def _parse_evolution_incoming(payload: dict) -> list[IncomingMessage]:
             out.append(IncomingMessage(id=key_id, sender=phone, type="image", media_id=key_id))
             continue
 
+        # Document message (PDF/image bank transfer receipt)
+        if "documentMessage" in msg_obj or item.get("messageType") == "documentMessage":
+            if not key_id or SEEN_MESSAGE_IDS.add_or_seen(key_id):
+                continue
+            doc_obj = msg_obj.get("documentMessage") if isinstance(msg_obj.get("documentMessage"), dict) else {}
+            mime_raw = str(doc_obj.get("mimetype") or doc_obj.get("mimeType") or "").strip()
+            mime_low = mime_raw.lower()
+            file_name = str(doc_obj.get("fileName") or doc_obj.get("title") or "").strip() or None
+            if mime_low == "application/pdf" or mime_low.startswith("image/") or (file_name or "").lower().endswith(".pdf"):
+                inline_b64 = msg_obj.get("base64") or item.get("base64") or doc_obj.get("base64")
+                if isinstance(inline_b64, str) and inline_b64:
+                    _cache_inline_media(key_id, inline_b64, mime_raw or "application/pdf")
+                out.append(
+                    IncomingMessage(id=key_id, sender=phone, type="document", text=file_name, media_id=key_id)
+                )
+            else:
+                out.append(IncomingMessage(id=key_id, sender=phone, type="unsupported_media", text="document"))
+            continue
+
+        # Unsupported media (voice notes, videos, stickers)
+        msg_type_raw = str(item.get("messageType") or "")
+        for media_key, media_label in (
+            ("audioMessage", "voice note"),
+            ("pttMessage", "voice note"),
+            ("videoMessage", "video"),
+            ("stickerMessage", "sticker"),
+        ):
+            if media_key in msg_obj or msg_type_raw == media_key:
+                if key_id and not SEEN_MESSAGE_IDS.add_or_seen(key_id):
+                    out.append(
+                        IncomingMessage(id=key_id, sender=phone, type="unsupported_media", text=media_label)
+                    )
+                break
+        else:
+            media_label = None
+        if media_label is not None or any(
+            k in msg_obj for k in ("audioMessage", "pttMessage", "videoMessage", "stickerMessage")
+        ) or msg_type_raw in {"audioMessage", "pttMessage", "videoMessage", "stickerMessage"}:
+            continue
+
         # Location message (delivery pin)
         loc_obj = msg_obj.get("locationMessage") or msg_obj.get("liveLocationMessage")
         if isinstance(loc_obj, dict) and "degreesLatitude" in loc_obj and "degreesLongitude" in loc_obj:
@@ -920,6 +960,13 @@ def parse_incoming(payload: dict) -> list[IncomingMessage]:
                     reply_id = inter.get(inter.get("type", ""), {}).get("id")
                 elif mtype == "image":
                     media_id = m["image"]["id"]
+                elif mtype == "document":
+                    doc = m.get("document", {})
+                    media_id = doc.get("id")
+                    text = doc.get("filename")
+                elif mtype in {"audio", "video", "sticker"}:
+                    text = "voice note" if mtype == "audio" else mtype
+                    mtype = "unsupported_media"
                 elif mtype == "location":
                     location = m["location"]
                     latitude = float(location["latitude"])

@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import (
-    Boolean, DateTime, Enum, ForeignKey, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint, func,
+    Boolean, DateTime, Enum, ForeignKey, Integer, LargeBinary, Numeric, String, Text, UniqueConstraint, false, func, true,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -119,6 +119,8 @@ class PaymentBatch(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     delivery_fee: Mapped[Decimal] = mapped_column(Numeric(10, 2))
+    delivery_discount: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0"), server_default="0")
+    promo_label: Mapped[str | None] = mapped_column(String(80), nullable=True)
     packaging_fee: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0"), server_default="0")
     total_amount: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     receipt_media_id: Mapped[str | None] = mapped_column(String(120))
@@ -293,3 +295,16 @@ class Fulfillment(Base):
     payment_batch: Mapped[PaymentBatch] = relationship(back_populates="fulfillment")
     area: Mapped["DeliveryArea | None"] = relationship()
     rider: Mapped["Rider | None"] = relationship()
+
+
+class StoreSettings(Base):
+    """Singleton row (id=1) holding live kitchen open/closed and launch promo controls."""
+
+    __tablename__ = "store_settings"
+
+    id: Mapped[int] = mapped_column(primary_key=True, default=1)
+    manual_closed: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    closed_note: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    promo_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    promo_ends_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=func.now(), onupdate=func.now())

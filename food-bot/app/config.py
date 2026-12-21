@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     evolution_api_url: str = ""
     evolution_api_key: str = ""
     evolution_instance: str = ""
+    evolution_webhook_secret: str = ""
 
     whatsapp_access_token: str = ""
     whatsapp_phone_number_id: str = ""
@@ -40,6 +41,15 @@ class Settings(BaseSettings):
     rider_window_warning_hours: int = 23
     overdue_grace_minutes: int = 10
     staff_takeover_minutes: int = 120
+    store_hours_enabled: bool = True
+    store_open_hour: int = 7
+    store_close_hour: int = 21
+    store_timezone: str = "Africa/Lagos"
+    promo_enabled: bool = True
+    promo_name: str = "Launch Promo: Free 1st Delivery"
+    promo_min_subtotal: Decimal = Decimal("1000.00")
+    promo_duration_days: int = 30
+    promo_end_date: str = ""
 
     # Print outgoing messages instead of sending them, and expose /dev/outbox for the simulator.
     dry_run: bool = False

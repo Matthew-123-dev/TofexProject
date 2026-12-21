@@ -35,6 +35,21 @@ def _is_evolution_webhook(payload: Any) -> bool:
     return "event" in payload or ("data" in payload and "entry" not in payload)
 
 
+def _evolution_secret_ok(request: Request) -> bool:
+    expected = settings.evolution_webhook_secret
+    if not expected:
+        return True
+    provided = (
+        request.headers.get("x-webhook-secret")
+        or request.headers.get("apikey")
+        or request.query_params.get("secret")
+        or ""
+    )
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, expected)
+
+
 @router.get("/webhook/whatsapp")
 async def verify(
     mode: str = Query("", alias="hub.mode"),
@@ -63,7 +78,10 @@ async def receive(
     if isinstance(payload, dict) and event_name and "event" not in payload:
         payload["event"] = event_name.replace("-", ".")
 
-    if not _is_evolution_webhook(payload) and not _signature_ok(raw, x_hub_signature_256):
+    if _is_evolution_webhook(payload):
+        if not _evolution_secret_ok(request):
+            raise HTTPException(status_code=403, detail="Invalid Evolution webhook secret")
+    elif not _signature_ok(raw, x_hub_signature_256):
         raise HTTPException(status_code=403, detail="Bad signature")
 
     background.add_task(process_payload, payload)

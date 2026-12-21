@@ -161,9 +161,13 @@ async def get_receipt(batch_id: int) -> Response:
         ).scalar_one_or_none()
         if stored is not None:
             mime_clean = (stored.mime_type or "").strip().lower()
-            if not mime_clean.startswith("image/"):
-                raise HTTPException(status_code=415, detail="Stored receipt is not a valid image.")
-            return Response(content=stored.content, media_type=mime_clean, headers=RECEIPT_HEADERS)
+            if not (mime_clean.startswith("image/") or mime_clean == "application/pdf"):
+                raise HTTPException(status_code=415, detail="Stored receipt is not a valid image or PDF.")
+            return Response(
+                content=stored.content,
+                media_type=mime_clean,
+                headers={**RECEIPT_HEADERS, "Content-Disposition": "inline"},
+            )
         if not batch.receipt_media_id:
             raise HTTPException(status_code=404, detail="No receipt has been uploaded for this order")
         media_id = batch.receipt_media_id
@@ -182,9 +186,13 @@ async def get_receipt(batch_id: int) -> Response:
     if not content:
         raise HTTPException(status_code=502, detail="Could not fetch the receipt image from WhatsApp.")
     mime_clean = (mime_type or "").strip().lower()
-    if not mime_clean.startswith("image/"):
-        raise HTTPException(status_code=415, detail="Receipt media is not a valid image.")
-    return Response(content=content, media_type=mime_clean, headers=RECEIPT_HEADERS)
+    if not (mime_clean.startswith("image/") or mime_clean == "application/pdf"):
+        raise HTTPException(status_code=415, detail="Receipt media is not a valid image or PDF.")
+    return Response(
+        content=content,
+        media_type=mime_clean,
+        headers={**RECEIPT_HEADERS, "Content-Disposition": "inline"},
+    )
 
 
 @router.delete("/api/staff/orders/{batch_id}")
@@ -589,6 +597,58 @@ async def update_delivery_area(area_id: int, payload: DeliveryAreaInput) -> dict
         return _area(area)
 
 
+class StoreStatusInput(BaseModel):
+    manual_closed: bool | None = None
+    closed_note: str | None = Field(default=None, max_length=200)
+    promo_active: bool | None = None
+    extend_promo_days: int | None = Field(default=None, ge=1, le=365)
+
+
+async def _store_status_payload(session) -> dict:
+    store = await order_service.get_or_create_store_settings(session)
+    is_open, closed_reason = await order_service.check_store_open(session)
+    redemptions = await session.scalar(
+        select(func.count())
+        .select_from(PaymentBatch)
+        .where(PaymentBatch.promo_label.is_not(None), PaymentBatch.status == OrderStatus.PAID)
+    )
+    return {
+        "is_open": is_open,
+        "closed_reason": closed_reason,
+        "manual_closed": bool(store.manual_closed),
+        "closed_note": store.closed_note,
+        "open_hour": settings.store_open_hour,
+        "close_hour": settings.store_close_hour,
+        "promo_active": bool(store.promo_active),
+        "promo_ends_at": store.promo_ends_at.isoformat() if store.promo_ends_at else None,
+        "promo_min_subtotal": str(settings.promo_min_subtotal),
+        "promo_redemptions": int(redemptions or 0),
+        "promo_name": settings.promo_name,
+    }
+
+
+@router.get("/api/staff/store-status")
+async def get_store_status() -> dict:
+    async with async_session_factory() as session:
+        return await _store_status_payload(session)
+
+
+@router.patch("/api/staff/store-status")
+async def update_store_status(payload: StoreStatusInput) -> dict:
+    async with async_session_factory() as session:
+        store = await order_service.get_or_create_store_settings(session)
+        if payload.manual_closed is not None:
+            store.manual_closed = payload.manual_closed
+        if payload.closed_note is not None:
+            store.closed_note = payload.closed_note.strip() or None
+        if payload.promo_active is not None:
+            store.promo_active = payload.promo_active
+        if payload.extend_promo_days is not None:
+            store.promo_ends_at = datetime.now(timezone.utc) + timedelta(days=payload.extend_promo_days)
+        await session.commit()
+        return await _store_status_payload(session)
+
+
 @router.get("/api/staff/takeovers")
 async def list_takeovers() -> list[dict]:
     now = datetime.now(timezone.utc)
@@ -662,6 +722,8 @@ def _batch(batch) -> dict:
         "status": batch.status.value,
         "total_amount": str(batch.total_amount),
         "delivery_fee": str(batch.delivery_fee),
+        "delivery_discount": str(getattr(batch, "delivery_discount", Decimal("0")) or Decimal("0")),
+        "promo_label": getattr(batch, "promo_label", None),
         "packaging_fee": str(getattr(batch, "packaging_fee", Decimal("0")) or Decimal("0")),
         "receipt_media_id": batch.receipt_media_id,
         "created_at": batch.created_at.isoformat() if batch.created_at else None,

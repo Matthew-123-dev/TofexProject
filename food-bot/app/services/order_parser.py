@@ -75,6 +75,19 @@ TRAILING_FILLER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Inline/standalone takeaway packaging phrases that customers mention alongside food items
+_INLINE_PACK_PHRASE_RE = re.compile(
+    r"\b(?:in|with|inside|plus)\s+(?:a\s+|an\s+|\d+\s+|one\s+|two\s+)?"
+    r"(?:small|big|large|medium|extra)?\s*"
+    r"(?:take[\s-]?away\s*(?:pack|packs|plate|plates|bowl|container)?|food\s+pack|pack|packs)\b(?!\s+of\b)",
+    re.IGNORECASE,
+)
+_PACKAGING_ONLY_RE = re.compile(
+    r"^(?:(?:small|big|large|medium|extra|food)\s+)*"
+    r"(?:take[\s-]?away(?:\s+(?:pack|packs|plate|plates|bowl|container))?|pack|packs|plate|plates|container|containers)$",
+    re.IGNORECASE,
+)
+
 # Canonical alias dictionary mapping local slang, sizes, and price shorthands to exact DB item names
 ITEM_ALIASES: dict[str, str] = {
     # Rice, Spaghetti & Porridge
@@ -851,9 +864,15 @@ def parse_typed_order(
                 draft.general_notes.extend(n for n in notes if n not in draft.general_notes)
             continue
 
+        # Strip inline packaging phrases like "in a big takeaway pack" without touching "1 pack of jollof"
+        stripped_pack = _INLINE_PACK_PHRASE_RE.sub(" ", without_mods)
+        stripped_pack = re.sub(r"\s+", " ", stripped_pack).strip(" ,.-")
+        if stripped_pack:
+            without_mods = stripped_pack
+
         item_phrase, qty, naira_amt = _extract_quantity_and_naira(without_mods)
         norm = _normalize_phrase(item_phrase)
-        if not norm:
+        if not norm or _PACKAGING_ONLY_RE.fullmatch(norm):
             continue
 
         # Check if `norm + " " + str(naira_amt)` matches a size-by-price alias (e.g. "shawarma of 1200" or "shawarma 2000")

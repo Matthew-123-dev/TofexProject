@@ -69,6 +69,8 @@ def fake_whatsapp(monkeypatch):
     monkeypatch.setattr(whatsapp, "send_location_request", AsyncMock(return_value=True))
     monkeypatch.setattr(settings, "staff_username", "admin")
     monkeypatch.setattr(settings, "staff_password", "test-staff-password-123")
+    monkeypatch.setattr(settings, "store_hours_enabled", False)
+    monkeypatch.setattr(settings, "promo_enabled", False)
     yield
     _clear_state_machine_ephemeral()
 
