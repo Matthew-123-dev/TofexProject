@@ -23,7 +23,7 @@ class _FakeResp:
 
 def _configure_moniebook(monkeypatch, *, branch_id: str = "", staff_id: str = "", pm_id: str = "") -> None:
     monkeypatch.setattr(settings, "dry_run", False)
-    monkeypatch.setattr(settings, "moniebook_api_url", "https://api.moniebook.moniepoint.com")
+    monkeypatch.setattr(settings, "moniebook_api_url", "https://api-moniebook.moniepoint.com")
     monkeypatch.setattr(settings, "moniebook_api_key", "mb-key-123")
     monkeypatch.setattr(settings, "moniebook_api_secret", "mb-secret-xyz")
     monkeypatch.setattr(settings, "moniebook_branch_id", branch_id)
@@ -38,12 +38,12 @@ def _patch_moniebook_http(monkeypatch, *, post_fn=None, request_fn=None) -> None
     orig_request = httpx.AsyncClient.request
 
     async def _post(self, url, *args, **kwargs):
-        if post_fn is not None and "moniebook.moniepoint.com" in str(url):
+        if post_fn is not None and "api-moniebook.moniepoint.com" in str(url):
             return await post_fn(self, url, *args, **kwargs)
         return await orig_post(self, url, *args, **kwargs)
 
     async def _request(self, method, url, *args, **kwargs):
-        if request_fn is not None and "moniebook.moniepoint.com" in str(url):
+        if request_fn is not None and "api-moniebook.moniepoint.com" in str(url):
             return await request_fn(self, method, url, *args, **kwargs)
         return await orig_request(self, method, url, *args, **kwargs)
 

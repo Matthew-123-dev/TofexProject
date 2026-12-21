@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     promo_duration_days: int = 30
     promo_end_date: str = ""
 
-    moniebook_api_url: str = "https://api.moniebook.moniepoint.com"
+    moniebook_api_url: str = "https://api-moniebook.moniepoint.com"
     moniebook_api_key: str = ""
     moniebook_api_secret: str = ""
     moniebook_branch_id: str = ""
