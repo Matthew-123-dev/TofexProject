@@ -51,6 +51,15 @@ class Settings(BaseSettings):
     promo_duration_days: int = 30
     promo_end_date: str = ""
 
+    moniebook_api_url: str = "https://api.moniebook.moniepoint.com"
+    moniebook_api_key: str = ""
+    moniebook_api_secret: str = ""
+    moniebook_branch_id: str = ""
+    moniebook_staff_id: str = ""
+    moniebook_payment_method_id: str = ""
+    moniebook_sync_interval_seconds: int = 120
+    moniebook_push_sales: bool = True
+
     # Print outgoing messages instead of sending them, and expose /dev/outbox for the simulator.
     dry_run: bool = False
     staff_username: str = "admin"
@@ -66,6 +75,10 @@ class Settings(BaseSettings):
         switch off the production safety checks.
         """
         return self.app_env.lower() == "production" or bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RAILWAY_ENVIRONMENT_NAME"))
+
+    @property
+    def moniebook_configured(self) -> bool:
+        return bool(self.moniebook_api_key.strip() and self.moniebook_api_secret.strip())
 
     @property
     def async_database_url(self) -> str:

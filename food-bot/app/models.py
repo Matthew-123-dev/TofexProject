@@ -92,6 +92,9 @@ class MenuItem(Base):
     # Once stock_quantity <= low_stock_threshold the item is hidden and staff are alerted.
     low_stock_threshold: Mapped[int] = mapped_column(Integer, default=0)
     availability_updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    moniebook_item_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
+    moniebook_variant_id: Mapped[str | None] = mapped_column(String(80), nullable=True, unique=True, index=True)
+    moniebook_cost_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
 
     @property
     def sellable_units(self) -> int | None:
@@ -124,6 +127,8 @@ class PaymentBatch(Base):
     packaging_fee: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0"), server_default="0")
     total_amount: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     receipt_media_id: Mapped[str | None] = mapped_column(String(120))
+    moniebook_sale_id: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    moniebook_sync_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[OrderStatus] = mapped_column(
         Enum(OrderStatus, native_enum=False, length=16, values_callable=lambda e: [m.value for m in e]),
         default=OrderStatus.PENDING,

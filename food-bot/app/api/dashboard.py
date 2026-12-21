@@ -27,7 +27,7 @@ from app.models import (
     SessionState,
     User,
 )
-from app.services import menu_service, order_service, state_machine, whatsapp
+from app.services import menu_service, moniebook_service, order_service, state_machine, whatsapp
 from app.utils import naira, normalize_phone
 
 async def require_staff(request: Request) -> None:
@@ -51,6 +51,13 @@ class MenuItemInput(BaseModel):
     stock_quantity: int | None = Field(default=None, ge=0)
     low_stock_threshold: int = Field(default=0, ge=0)
     is_available: bool = True
+    moniebook_item_id: str | None = Field(default=None, max_length=80)
+    moniebook_variant_id: str | None = Field(default=None, max_length=80)
+
+
+class MoniebookLinkInput(BaseModel):
+    moniebook_item_id: str | None = Field(default=None, max_length=80)
+    moniebook_variant_id: str | None = Field(default=None, max_length=80)
 
 
 class RiderInput(BaseModel):
@@ -234,7 +241,26 @@ async def approve_order(batch_id: int) -> dict:
         if pickup:
             text = text.replace("as soon as it's on its way", "when it's ready for pickup")
         await whatsapp.send_text(phone, text)
-        return {"status": "paid", "batch_id": batch.id, "low_stock": low_stock}
+
+        moniebook_sale_id = batch.moniebook_sale_id
+        moniebook_sync_error: str | None = None
+        if settings.moniebook_configured and settings.moniebook_push_sales and not batch.moniebook_sale_id:
+            try:
+                await moniebook_service.register_batch_sale(session, batch)
+                await session.commit()
+                moniebook_sale_id = batch.moniebook_sale_id
+            except Exception as exc:
+                batch.moniebook_sync_error = str(exc)[:400]
+                moniebook_sync_error = batch.moniebook_sync_error
+                await session.commit()
+
+        return {
+            "status": "paid",
+            "batch_id": batch.id,
+            "low_stock": low_stock,
+            "moniebook_sale_id": moniebook_sale_id,
+            "moniebook_sync_error": moniebook_sync_error,
+        }
 
 
 @router.post("/api/staff/orders/{batch_id}/reject")
@@ -649,6 +675,76 @@ async def update_store_status(payload: StoreStatusInput) -> dict:
         return await _store_status_payload(session)
 
 
+@router.get("/api/staff/moniebook/status")
+async def get_moniebook_status() -> dict:
+    async with async_session_factory() as session:
+        return await moniebook_service.get_sync_status(session)
+
+
+@router.post("/api/staff/moniebook/sync")
+async def trigger_moniebook_sync() -> dict:
+    if not settings.moniebook_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="Moniebook API key and secret are not configured on this server.",
+        )
+    async with async_session_factory() as session:
+        try:
+            result = await moniebook_service.sync_items_from_moniebook(session)
+            await session.commit()
+            return result
+        except moniebook_service.MoniebookError as exc:
+            await session.rollback()
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.patch("/api/staff/menu/{item_id}/moniebook-link")
+async def link_menu_item_moniebook(item_id: int, payload: MoniebookLinkInput) -> dict:
+    async with async_session_factory() as session:
+        item = await session.get(MenuItem, item_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Menu item not found")
+        item.moniebook_item_id = (payload.moniebook_item_id or "").strip() or None
+        item.moniebook_variant_id = (payload.moniebook_variant_id or "").strip() or None
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="That Moniebook variant is already linked to another menu item.",
+            ) from exc
+        await session.refresh(item)
+        return _menu_item(item)
+
+
+@router.post("/api/staff/orders/{batch_id}/sync-moniebook")
+async def sync_order_to_moniebook(batch_id: int) -> dict:
+    if not settings.moniebook_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="Moniebook API key and secret are not configured on this server.",
+        )
+    async with async_session_factory() as session:
+        batch = await order_service.get_batch(session, batch_id)
+        if batch is None:
+            raise HTTPException(status_code=404, detail="Payment batch not found")
+        if batch.status != OrderStatus.PAID:
+            raise HTTPException(status_code=409, detail="Only paid orders can be pushed to Moniebook.")
+        try:
+            result = await moniebook_service.register_batch_sale(session, batch)
+            await session.commit()
+            return {
+                "status": "synced" if batch.moniebook_sale_id else "skipped",
+                "moniebook_sale_id": batch.moniebook_sale_id,
+                "detail": result,
+            }
+        except moniebook_service.MoniebookError as exc:
+            batch.moniebook_sync_error = str(exc)[:400]
+            await session.commit()
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
 @router.get("/api/staff/takeovers")
 async def list_takeovers() -> list[dict]:
     now = datetime.now(timezone.utc)
@@ -711,6 +807,8 @@ def _menu_item(item: MenuItem) -> dict:
         "stock_quantity": item.stock_quantity,
         "low_stock_threshold": item.low_stock_threshold,
         "is_available": item.is_available,
+        "moniebook_item_id": getattr(item, "moniebook_item_id", None),
+        "moniebook_variant_id": getattr(item, "moniebook_variant_id", None),
     }
 
 
@@ -726,6 +824,8 @@ def _batch(batch) -> dict:
         "promo_label": getattr(batch, "promo_label", None),
         "packaging_fee": str(getattr(batch, "packaging_fee", Decimal("0")) or Decimal("0")),
         "receipt_media_id": batch.receipt_media_id,
+        "moniebook_sale_id": getattr(batch, "moniebook_sale_id", None),
+        "moniebook_sync_error": getattr(batch, "moniebook_sync_error", None),
         "created_at": batch.created_at.isoformat() if batch.created_at else None,
         "customer": customer_user.name or customer_user.phone_number,
         "phone_number": customer_user.phone_number,

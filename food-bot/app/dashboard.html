@@ -1707,7 +1707,7 @@
   </div>
 
 <script>
-let data = { items: [], orders: [], riders: [], areas: [], archivedRiders: [], takeovers: [], storeStatus: null };
+let data = { items: [], orders: [], riders: [], areas: [], archivedRiders: [], takeovers: [], storeStatus: null, moniebook: null };
 let searchQuery = '';
 let orderFilter = 'all';
 let menuCatFilter = 'all';
@@ -1873,16 +1873,17 @@ function setMenuCatFilter(c) { menuCatFilter = c; render(); }
 
 async function load() {
   try {
-    const [items, orders, riders, areas, archivedRiders, takeovers, storeStatus] = await Promise.all([
+    const [items, orders, riders, areas, archivedRiders, takeovers, storeStatus, moniebook] = await Promise.all([
       request('/api/staff/menu'),
       request('/api/staff/orders'),
       request('/api/staff/riders'),
       request('/api/staff/delivery-areas'),
       request('/api/staff/riders/archived'),
       request('/api/staff/takeovers').catch(() => []),
-      request('/api/staff/store-status').catch(() => null)
+      request('/api/staff/store-status').catch(() => null),
+      request('/api/staff/moniebook/status').catch(() => null)
     ]);
-    data = { items, orders, riders, areas, archivedRiders, takeovers, storeStatus };
+    data = { items, orders, riders, areas, archivedRiders, takeovers, storeStatus, moniebook };
     render();
     updateSoundBtn();
     checkAlerts();
@@ -1942,6 +1943,11 @@ function detailBlock(o) {
   }
   if (o.promo_label) {
     out.push(`<div class="muted">🎉 ${esc(o.promo_label)} (-<strong>${money(o.delivery_discount || 0)}</strong>)</div>`);
+  }
+  if (o.moniebook_sale_id) {
+    out.push(`<div class="muted">📒 Moniebook synced</div>`);
+  } else if (o.moniebook_sync_error) {
+    out.push(`<div class="badge crimson">Moniebook sync failed: ${esc(o.moniebook_sync_error)}</div><div class="actions"><button type="button" class="secondary btn-sm" onclick="retryMoniebookSync(${o.id})">🔁 Retry Moniebook sync</button></div>`);
   }
   if (f.type === 'pickup') {
     out.push('<div class="muted"><strong>Pickup order</strong> · Collect at the outlet</div>');
@@ -2191,7 +2197,11 @@ async function toggleKitchen() {
   const s = data.storeStatus;
   if (!s) return;
   try {
-    await request('/api/staff/store-status', { method: 'PATCH', body: JSON.stringify({ manual_closed: !s.manual_closed }) });
+    await request('/api/staff/store-status', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ manual_closed: !s.manual_closed })
+    });
     notice(!s.manual_closed ? 'Kitchen paused — new orders are blocked.' : 'Kitchen reopened!');
     load();
   } catch (e) { notice(e.message, true); }
@@ -2200,8 +2210,83 @@ async function togglePromo() {
   const s = data.storeStatus;
   if (!s) return;
   try {
-    await request('/api/staff/store-status', { method: 'PATCH', body: JSON.stringify({ promo_active: !s.promo_active }) });
+    await request('/api/staff/store-status', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ promo_active: !s.promo_active })
+    });
     notice(!s.promo_active ? 'Launch promo enabled.' : 'Launch promo turned off.');
+    load();
+  } catch (e) { notice(e.message, true); }
+}
+async function syncMoniebookNow() {
+  try {
+    const res = await request('/api/staff/moniebook/sync', { method: 'POST' });
+    notice(`Moniebook synced: ${res.updated} updated, ${res.auto_linked} newly linked, ${res.unlinked_count} unlinked.`);
+    load();
+  } catch (e) { notice(e.message, true); }
+}
+async function retryMoniebookSync(id) {
+  try {
+    await request(`/api/staff/orders/${id}/sync-moniebook`, { method: 'POST' });
+    notice(`Order #${id} synced to Moniebook!`);
+    load();
+  } catch (e) { notice(e.message, true); }
+}
+function openUnlinkedMoniebookModal() {
+  const mb = data.moniebook || {};
+  const list = mb.unlinked || [];
+  if (!list.length) {
+    openModal('Unlinked Moniebook items', '<p class="muted" style="margin:0">No unlinked Moniebook items right now. Run Sync Moniebook to refresh.</p>');
+    return;
+  }
+  const rows = list.map((u, idx) => {
+    const label = u.variant_name && u.variant_name.toLowerCase() !== 'default' ? `${u.name} (${u.variant_name})` : u.name;
+    const price = u.sell_price ? money(u.sell_price) : 'No price';
+    const stock = u.current_stock != null ? `Stock: ${u.current_stock}` : 'Untracked';
+    const options = data.items
+      .filter(i => !i.moniebook_variant_id)
+      .map(i => `<option value="${i.id}">${esc(i.name)} (${esc(i.category)})</option>`)
+      .join('');
+    return `
+      <div class="card" style="padding:12px;margin-bottom:10px;display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <strong>${esc(label)}</strong>
+          <span class="muted">${price} · ${esc(stock)}</span>
+        </div>
+        <div class="actions" style="margin:0;flex-wrap:wrap">
+          <button type="button" class="primary btn-sm" onclick="addFromMoniebook(${idx})">Add to Menu</button>
+          <select id="mbLinkSel_${idx}" style="max-width:220px"><option value="">Link to existing dish...</option>${options}</select>
+          <button type="button" class="secondary btn-sm" onclick="linkExistingFromMoniebook(${idx})">Link</button>
+        </div>
+      </div>`;
+  }).join('');
+  openModal(`Unlinked Moniebook items (${list.length})`, `<div style="max-height:65vh;overflow:auto">${rows}</div>`);
+}
+function addFromMoniebook(idx) {
+  const u = (data.moniebook?.unlinked || [])[idx];
+  if (!u) return;
+  const label = u.variant_name && u.variant_name.toLowerCase() !== 'default' ? `${u.name} (${u.variant_name})` : u.name;
+  menuFormModal(null, {
+    name: label,
+    price: u.sell_price ?? '',
+    stock_quantity: u.current_stock != null ? Math.max(0, Math.floor(Number(u.current_stock))) : '',
+    moniebook_item_id: u.item_id,
+    moniebook_variant_id: u.variant_id,
+  });
+}
+async function linkExistingFromMoniebook(idx) {
+  const u = (data.moniebook?.unlinked || [])[idx];
+  const sel = document.getElementById(`mbLinkSel_${idx}`);
+  if (!u || !sel || !sel.value) return notice('Choose a menu item to link first.', true);
+  try {
+    await request(`/api/staff/menu/${sel.value}/moniebook-link`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ moniebook_item_id: u.item_id, moniebook_variant_id: u.variant_id })
+    });
+    notice('Linked to Moniebook item!');
+    closeModal();
     load();
   } catch (e) { notice(e.message, true); }
 }
@@ -2468,7 +2553,13 @@ function render() {
   }
 
   if (page === 'menu') {
-    renderHeader('Manage menu', 'Keep dishes priced, stocked, and ready to order.', `<button class="primary" onclick="addMenu()">+ Add item</button>`);
+    const mb = data.moniebook;
+    const mbBtns = mb && mb.configured
+      ? `<span class="badge ${mb.last_error ? 'crimson' : 'green'}">Moniebook: ${mb.linked_items}/${mb.total_items} linked</span>
+         <button type="button" class="secondary" onclick="syncMoniebookNow()">🔄 Sync Moniebook</button>
+         ${mb.unlinked_count ? `<button type="button" class="secondary" onclick="openUnlinkedMoniebookModal()">Unlinked (${mb.unlinked_count})</button>` : ''}`
+      : '';
+    renderHeader('Manage menu', 'Keep dishes priced, stocked, and ready to order.', `${mbBtns}<button class="primary" onclick="addMenu()">+ Add item</button>`);
     const cats = ['all', ...new Set(data.items.map(i => i.category))];
     document.querySelector('#app').innerHTML = `
       <div class="chips-row">
@@ -2598,17 +2689,18 @@ function confirmModal(title, message, confirmLabel = 'Confirm', danger = false) 
   });
 }
 
-function menuFormModal(item = null) {
+function menuFormModal(item = null, prefill = null) {
   const categories = [...new Set(data.items.map(i => i.category))];
+  const src = item || prefill || {};
   openModal(item ? 'Edit menu item' : 'Add menu item', `
     <form id="menuForm" class="form-grid">
-      <label>Name<input id="mfName" required maxlength="120" value="${esc(item?.name || '')}"></label>
-      <label>Category<input id="mfCategory" required maxlength="60" list="categoryList" value="${esc(item?.category || '')}"></label>
+      <label>Name<input id="mfName" required maxlength="120" value="${esc(src.name || '')}"></label>
+      <label>Category<input id="mfCategory" required maxlength="60" list="categoryList" value="${esc(src.category || '')}"></label>
       <datalist id="categoryList">${categories.map(c => `<option value="${esc(c)}">`).join('')}</datalist>
-      <label>Price (₦)<input id="mfPrice" inputmode="decimal" autocomplete="off" required value="${item?.price ?? ''}"></label>
-      <label>Stock qty (blank = untracked)<input id="mfStock" type="number" min="0" value="${item?.stock_quantity ?? ''}"></label>
-      <label>Low stock alert<input id="mfLow" type="number" min="0" value="${item?.low_stock_threshold ?? 0}"></label>
-      <label>Description<input id="mfDesc" maxlength="500" value="${esc(item?.description || '')}"></label>
+      <label>Price (₦)<input id="mfPrice" inputmode="decimal" autocomplete="off" required value="${src.price ?? ''}"></label>
+      <label>Stock qty (blank = untracked)<input id="mfStock" type="number" min="0" value="${src.stock_quantity ?? ''}"></label>
+      <label>Low stock alert<input id="mfLow" type="number" min="0" value="${src.low_stock_threshold ?? 0}"></label>
+      <label>Description<input id="mfDesc" maxlength="500" value="${esc(src.description || '')}"></label>
       <label class="checkbox-label"><input id="mfAvailable" type="checkbox" ${(item ? item.is_available : true) ? 'checked' : ''}> Available for ordering</label>
       <div class="actions modal-actions">
         <button type="button" class="secondary" onclick="closeModal()">Cancel</button>
@@ -2625,7 +2717,9 @@ function menuFormModal(item = null) {
       description: tidy(mfDesc.value) || null,
       stock_quantity: stockRaw === '' ? null : Number(stockRaw),
       low_stock_threshold: Number(mfLow.value || 0),
-      is_available: mfAvailable.checked
+      is_available: mfAvailable.checked,
+      moniebook_item_id: src.moniebook_item_id || null,
+      moniebook_variant_id: src.moniebook_variant_id || null
     };
     try {
       if (item) await request(`/api/staff/menu/${item.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });

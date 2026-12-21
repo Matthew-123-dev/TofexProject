@@ -18,6 +18,7 @@ import app.database as app_database
 import app.main as app_main
 import app.seed as app_seed
 import app.services.scheduler as scheduler_module
+from app.services import moniebook_service
 from app.config import settings
 from app.database import Base, get_session
 from app.main import app, get_db
@@ -71,7 +72,11 @@ def fake_whatsapp(monkeypatch):
     monkeypatch.setattr(settings, "staff_password", "test-staff-password-123")
     monkeypatch.setattr(settings, "store_hours_enabled", False)
     monkeypatch.setattr(settings, "promo_enabled", False)
+    monkeypatch.setattr(settings, "moniebook_api_key", "")
+    monkeypatch.setattr(settings, "moniebook_api_secret", "")
+    moniebook_service.reset_runtime_cache()
     yield
+    moniebook_service.reset_runtime_cache()
     _clear_state_machine_ephemeral()
 
 

@@ -12,7 +12,7 @@ from app.messages import M13_REMINDER, M14_CANCELLED, M18_DELIVERED, R4_PICKUP_R
 from app.models import (
     Fulfillment, FulfillmentStage, Order, OrderStatus, PaymentBatch, ProcessedMessage, Rider, SessionState, User,
 )
-from app.services import state_machine, whatsapp
+from app.services import moniebook_service, state_machine, whatsapp
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,8 @@ CHECKOUT_STATES = (
 )
 
 _last_cleanup = 0.0
+_last_moniebook_stock_sync = 0.0
+_last_moniebook_full_sync = 0.0
 
 
 def _reminder_flags(value: str | None) -> list[str]:
@@ -248,6 +250,28 @@ async def _cleanup_processed_messages(now: datetime) -> None:
         await session.commit()
 
 
+async def _process_moniebook_sync(now: datetime) -> None:
+    """Periodically sync Moniebook menu items (every 10m) and stock levels (every configured interval)."""
+    global _last_moniebook_stock_sync, _last_moniebook_full_sync
+    if not settings.moniebook_configured or settings.dry_run:
+        return
+    mono_now = time.monotonic()
+    interval = max(30, int(settings.moniebook_sync_interval_seconds))
+    need_full = _last_moniebook_full_sync == 0.0 or (mono_now - _last_moniebook_full_sync >= 600)
+    need_stock = _last_moniebook_stock_sync == 0.0 or (mono_now - _last_moniebook_stock_sync >= interval)
+    if not need_full and not need_stock:
+        return
+    async with async_session_factory() as session:
+        if need_full:
+            await moniebook_service.sync_items_from_moniebook(session)
+            _last_moniebook_full_sync = mono_now
+            _last_moniebook_stock_sync = mono_now
+        else:
+            await moniebook_service.sync_stock_from_moniebook(session)
+            _last_moniebook_stock_sync = mono_now
+        await session.commit()
+
+
 async def run_once() -> None:
     now = datetime.now(timezone.utc)
     for step in (
@@ -256,6 +280,7 @@ async def run_once() -> None:
         _process_thank_you,
         _process_rider_pickup_reminders,
         _process_rider_windows,
+        _process_moniebook_sync,
         _cleanup_processed_messages,
     ):
         try:
