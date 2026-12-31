@@ -34,3 +34,6 @@ htmlcov/
 # OS metadata
 .DS_Store
 Thumbs.db
+
+# Promotional campaign media & renders (local only)
+promo_output/
